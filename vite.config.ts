@@ -7,10 +7,9 @@ export default defineConfig(({mode}) => {
   const env = loadEnv(mode, '.', '');
   return {
     plugins: [react(), tailwindcss()],
-    define: {
-      'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY || ''),
-      'import.meta.env.VITE_GEMINI_API_KEY': JSON.stringify(env.VITE_GEMINI_API_KEY || env.GEMINI_API_KEY || ''),
-    },
+    // The Gemini API key is deliberately NOT exposed to the client bundle.
+    // All model traffic goes through the server proxy at /api/genai, which
+    // injects the key server-side. Do not re-add a `define` for it here.
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

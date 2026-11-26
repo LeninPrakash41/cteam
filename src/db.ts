@@ -1,6 +1,9 @@
 /**
- * PostgreSQL Backend Client Adapter
- * Replaces Firebase Auth & Firestore SDK calls with REST API & WebSocket listeners
+ * Backend client adapter.
+ *
+ * Authentication is a real server-side session: the browser never holds a
+ * token. `/api/auth/*` sets an HttpOnly cookie, and every request below is
+ * authorised by that cookie. Nothing here trusts localStorage for identity.
  */
 
 export interface AuthUser {
@@ -10,106 +13,118 @@ export interface AuthUser {
   photoURL?: string;
 }
 
-const STORAGE_KEY = 'cteam_user_session';
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
 
-export function getStoredUser(): AuthUser | null {
+interface ServerUser {
+  id: string;
+  email: string;
+  name?: string;
+  avatarUrl?: string;
+}
+
+function toAuthUser(user: ServerUser): AuthUser {
+  return {
+    uid: user.id,
+    email: user.email,
+    displayName: user.name,
+    photoURL: user.avatarUrl
+  };
+}
+
+async function readError(res: Response, fallback: string): Promise<string> {
   try {
-    const data = localStorage.getItem(STORAGE_KEY);
-    return data ? JSON.parse(data) : null;
-  } catch (e) {
+    const data = await res.json();
+    return data?.error || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+/** Returns the signed-in user, or null when there is no valid session. */
+export async function fetchCurrentUser(): Promise<AuthUser | null> {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.user ? toAuthUser(data.user) : null;
+  } catch {
     return null;
   }
 }
 
-export function setStoredUser(user: AuthUser | null) {
-  if (user) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(user));
-  } else {
-    localStorage.removeItem(STORAGE_KEY);
+export async function signIn(email: string, password: string): Promise<AuthUser> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password })
+  });
+
+  if (!res.ok) {
+    throw new ApiError(await readError(res, 'Could not sign in.'), res.status);
   }
+
+  const data = await res.json();
+  return toAuthUser(data.user);
 }
 
-export async function signInWithGoogle(): Promise<AuthUser> {
-  // Demo Google Sign-In simulation for PostgreSQL auth backend
-  const demoUser: AuthUser = {
-    uid: 'user_default_123',
-    email: 'founder@example.com',
-    displayName: 'Founder',
-    photoURL: 'https://picsum.photos/seed/founder/200'
-  };
+export async function signUp(email: string, password: string, name: string): Promise<AuthUser> {
+  const res = await fetch('/api/auth/signup', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password, name })
+  });
 
-  try {
-    const res = await fetch('/api/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: demoUser.uid,
-        email: demoUser.email,
-        name: demoUser.displayName,
-        avatarUrl: demoUser.photoURL
-      })
-    });
-    const data = await res.json();
-    if (data.user) {
-      setStoredUser(demoUser);
-      return demoUser;
-    }
-  } catch (e) {
-    console.error("Auth backend error:", e);
+  if (!res.ok) {
+    throw new ApiError(await readError(res, 'Could not create the account.'), res.status);
   }
 
-  setStoredUser(demoUser);
-  return demoUser;
+  const data = await res.json();
+  return toAuthUser(data.user);
 }
 
 export async function logOut(): Promise<void> {
-  setStoredUser(null);
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+  } catch {
+    // Clearing the local session below is what matters to the UI.
+  }
 }
 
-// Database helper functions calling backend APIs
+/**
+ * Fetch helper for the JSON API.
+ *
+ * Failures are surfaced, never swallowed: a write that did not reach the
+ * server must not look like it succeeded.
+ */
 export async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
-  const method = (options?.method || 'GET').toUpperCase();
-  let res: Response | null = null;
-  
+  let res: Response;
+
   try {
     res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
-      ...options
+      credentials: 'same-origin',
+      ...options,
+      headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) }
     });
-  } catch (e) {
-    // Network fetch error (e.g. dev proxy down)
+  } catch (e: any) {
+    throw new ApiError(e?.message || 'Could not reach the server.', 0);
   }
 
-  // Fallback to direct Express backend port if proxy returned error (404, 500, 502, 503) or fetch failed
-  if ((!res || !res.ok) && url.startsWith('/api/')) {
-    const backendHost = (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'))
-      ? 'http://localhost:3000' 
-      : '';
-    if (backendHost) {
-      try {
-        const fallbackRes = await fetch(`${backendHost}${url}`, {
-          headers: { 'Content-Type': 'application/json', ...(options?.headers || {}) },
-          ...options
-        });
-        if (fallbackRes.ok) {
-          return fallbackRes.json();
-        }
-      } catch (e) {
-        // ignore direct fallback error
-      }
-    }
+  if (res.status === 401) {
+    throw new ApiError('Your session has expired. Please sign in again.', 401);
   }
 
-  if (res && res.ok) {
-    return res.json();
+  if (!res.ok) {
+    throw new ApiError(await readError(res, `Request failed (${res.status}).`), res.status);
   }
 
-  // For write operations (POST, PATCH, DELETE), log warning and return safe mock response to keep UI smooth
-  if (method !== 'GET') {
-    console.warn(`API ${method} ${url} warning: backend returned ${res?.status || 500}. Operating with local optimistic state.`);
-    return { success: true } as unknown as T;
-  }
-
-  const errorData = res ? await res.json().catch(() => ({})) : {};
-  throw new Error(errorData.error || `HTTP error ${res?.status || 500}`);
+  return res.json();
 }

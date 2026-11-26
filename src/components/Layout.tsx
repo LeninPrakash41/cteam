@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { Users, MessageSquare, LogOut, Briefcase, Target, Menu, X, Settings, Award } from 'lucide-react';
 import { useCSuite } from '../store';
@@ -11,12 +11,20 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function Layout() {
-  const { company, user } = useCSuite();
+  const { company, user, markSignedOut, authReady, hasSession } = useCSuite();
   const navigate = useNavigate();
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
+  // The workspace is for signed-in users only.
+  useEffect(() => {
+    if (authReady && !hasSession) {
+      navigate('/', { replace: true });
+    }
+  }, [authReady, hasSession, navigate]);
+
   const handleLogout = async () => {
     await logOut();
+    markSignedOut();
     navigate('/');
   };
 

@@ -1320,8 +1320,10 @@ export function Boardroom() {
                 ) : (
                   <span className="w-4 h-4 rounded-full bg-indigo-100 text-indigo-700 text-[9px] font-bold flex items-center justify-center">C</span>
                 )}
-                <span className="font-semibold text-indigo-600">{sq.role.split(' ')[0]}:</span>
-                <span className="truncate max-w-[220px]">{sq.text.replace(/^@[^\s]+\s+/, '')}</span>
+                <span className="font-semibold text-indigo-600">{sq.agent?.name || sq.role}:</span>
+                <span className="truncate max-w-[220px]">
+                  {sq.agent ? sq.text.replace(`@${sq.agent.name} `, '') : sq.text}
+                </span>
               </button>
             ))}
           </div>

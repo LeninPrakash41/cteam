@@ -22,15 +22,24 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
   throw new Error(JSON.stringify(errInfo));
 }
 
-function getGeminiApiKey(): string {
-  const key =
-    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) ||
-    (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY);
-  return key || 'DEMO_KEY';
+/**
+ * Base URL for the server-side Gemini proxy.
+ *
+ * The real API key lives only on the server. The SDK is pointed at our own
+ * origin, the proxy forwards each request to Google with the key attached,
+ * and the session cookie is what authorises the call.
+ */
+export function getGenAiProxyBaseUrl(): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/api/genai`;
 }
 
 function getAiClient(): GoogleGenAI {
-  return new GoogleGenAI({ apiKey: getGeminiApiKey() });
+  return new GoogleGenAI({
+    // Placeholder only. The proxy replaces it with the server's real key.
+    apiKey: 'proxied-by-server',
+    httpOptions: { baseUrl: getGenAiProxyBaseUrl() }
+  });
 }
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 5, delay = 2000): Promise<T> {
@@ -65,7 +74,7 @@ export async function generateTeam(industry: string, category: string, companyNa
   - name: a realistic full name
   - bio: a brief, professional biography highlighting their 28 years of experience and specific achievements relevant to the industry.
   - expertise: an array of 3-5 specific areas of expertise (strings).
-  - avatarUrl: a realistic avatar URL using picsum (e.g., "https://picsum.photos/seed/ceo-${companyName.replace(/\\s+/g, '')}/200")
+  - avatarUrl: a portrait avatar URL in the form "https://api.dicebear.com/7.x/personas/svg?seed=<id>-${companyName.replace(/\\s+/g, '')}" where <id> is this member's id. Always use this exact host and style so every executive reads as a person.
   `;
 
   const response = await withRetry(async () => await getAiClient().models.generateContent({
@@ -94,16 +103,23 @@ export async function generateTeam(industry: string, category: string, companyNa
     }
   }));
 
+  let parsed: Agent[];
   try {
-    let text = (response.text || "[]").trim();
+    let text = (response.text || "").trim();
     if (text.startsWith('```')) {
-      text = text.replace(/^```(?:json)?\\n?/, '').replace(/\\n?```$/, '').trim();
+      text = text.replace(/^```(?:json)?\s*/, '').replace(/```$/, '').trim();
     }
-    return JSON.parse(text) as Agent[];
+    parsed = JSON.parse(text) as Agent[];
   } catch (e) {
     console.error("Failed to parse team generation response", e);
-    return [];
+    throw new Error("The board could not be assembled: the model returned an unreadable response. Please try again.");
   }
+
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error("The board could not be assembled: no executives were returned. Please try again.");
+  }
+
+  return parsed;
 }
 
 export async function generateGoals(objective: string, company: CompanyContext): Promise<{ smartGoals: string[], kpis: string[] }> {
