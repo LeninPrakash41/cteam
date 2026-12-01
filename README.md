@@ -12,21 +12,45 @@ npm install
 ```
 
 ### 2. Configure Environment Variables
-Copy `.env.example` to `.env` and configure your API keys (e.g., Firebase, Gemini API credentials).
+Copy `.env.example` to `.env` and set `GEMINI_API_KEY`.
+
+`GEMINI_API_KEY` is read **only by the server**. The browser never receives it:
+all model traffic (including the Live voice websocket) is proxied through
+`/api/genai`, which attaches the key server-side. Do not add a `VITE_`-prefixed
+copy of it — anything with that prefix is compiled into the public bundle.
 
 ### 3. Run the Development Server
 ```bash
 npm run dev
 ```
-Open your browser and navigate to `http://localhost:5000` (or the local port shown in your terminal).
+The server listens on port `3000` by default; set `PORT` to change it
+(`PORT=5000 npm run dev`). Open the port shown in your terminal.
+
+## Authentication
+
+Accounts are email + password, held in the `users` table with scrypt-hashed
+passwords. A successful sign-in issues a session token stored as an HttpOnly
+cookie (`csuite_session`, 30 days); only the SHA-256 hash of the token is kept
+server-side.
+
+Every `/api` route requires a valid session apart from `/api/health`, the
+`/api/auth/*` endpoints and `/api/at/voice` (the inbound Africa's Talking
+webhook). Beyond authentication, each request is checked for ownership: a
+workspace, and every agent, message, task, goal, asset and resolution inside it,
+is reachable only by the user who owns the company. `ownerId` is always taken
+from the session, never from the request body or query string.
+
+Websocket upgrades (`/api/frontend/stream` and the Gemini Live relay) are
+authenticated with the same cookie and rejected with `401` without it.
 
 ## Reproducible Testing Instructions
 
 To thoroughly test the application and its features, please follow these step-by-step instructions:
 
 ### 1. Access the Application
-- Open your browser to `http://localhost:5000` (or your local development URL).
-- Click on **"Get Started"** or **"Login"** to authenticate using your Google account.
+- Open your browser to the local development URL.
+- Click **"Take your seat"** to create an account, or **"Log in"** if you already have one.
+- Passwords must be at least 8 characters.
 
 ### 2. Onboarding (First-time users)
 - If this is your first time logging in, you will be directed to the Onboarding screen.
@@ -63,14 +87,12 @@ To thoroughly test the application and its features, please follow these step-by
 - Test the "Regenerate Avatar" button on any agent's card to ensure the avatar updates correctly.
 
 
-Default Account Credentials
-System Admin Account:
+## Seeded Demo Accounts
 
-Email: admin@csuite.ai
-Password: AdminPassword123!
-ID: admin_01
-Default Founder Account:
+These two accounts are created on first boot for local testing. They are
+convenience fixtures for development — change or remove them before deploying.
 
-Email: founder@example.com
-Password: FounderPassword123!
-ID: user_default_123
+| Account | Email | Password |
+| --- | --- | --- |
+| System Admin (`admin_01`) | `admin@csuite.ai` | `AdminPassword123!` |
+| Founder (`user_default_123`) | `founder@example.com` | `FounderPassword123!` |

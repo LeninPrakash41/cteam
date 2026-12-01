@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { GoogleGenAI, LiveServerMessage, Modality, FunctionDeclaration, Type } from "@google/genai";
+import { getGenAiProxyBaseUrl } from "../services/ai";
 import { apiFetch } from '../db';
 import { Agent, CompanyContext } from '../types';
 
@@ -189,11 +190,12 @@ export function useGeminiLive({ company, team, onMessage }: UseGeminiLiveProps) 
     try {
       setError(null);
       transcriptionBufferRef.current = '';
-      const apiKey =
-        (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GEMINI_API_KEY) ||
-        (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY) ||
-        'DEMO_KEY';
-      const ai = new GoogleGenAI({ apiKey });
+      // Routed through the server proxy: the live websocket opens against our
+      // own origin and the server dials Google with the real key.
+      const ai = new GoogleGenAI({
+        apiKey: 'proxied-by-server',
+        httpOptions: { baseUrl: getGenAiProxyBaseUrl() }
+      });
       
       const systemInstruction = `You are the virtual C-Suite board of ${company.name}. 
       The board members are:

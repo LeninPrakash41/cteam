@@ -1,10 +1,13 @@
 import React, { createContext, useContext, useState, ReactNode, useEffect, useCallback } from 'react';
 import { Agent, CompanyContext, Message, Task, Goal, MarketingAsset, BoardResolution } from './types';
-import { AuthUser, getStoredUser, apiFetch } from './db';
+import { AuthUser, fetchCurrentUser, apiFetch } from './db';
 
 interface CSuiteContextType {
   user: AuthUser | null;
   authReady: boolean;
+  hasSession: boolean;
+  markSignedIn: (user: AuthUser) => void;
+  markSignedOut: () => void;
   company: CompanyContext | null;
   companyLoading: boolean;
   setCompany: (company: CompanyContext | null) => void;
@@ -38,6 +41,7 @@ const CSuiteContext = createContext<CSuiteContextType | undefined>(undefined);
 export function CSuiteProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [hasSession, setHasSession] = useState(false);
   const [company, setCompany] = useState<CompanyContext | null>(null);
   const [companyLoading, setCompanyLoading] = useState(true);
   const [team, setTeam] = useState<Agent[]>([]);
@@ -47,22 +51,40 @@ export function CSuiteProvider({ children }: { children: ReactNode }) {
   const [assets, setAssets] = useState<MarketingAsset[]>([]);
   const [resolutions, setResolutions] = useState<BoardResolution[]>([]);
 
-  // 1. Auth initialization
+  // 1. Auth initialization - the server session is the source of truth.
   useEffect(() => {
-    const stored = getStoredUser();
-    if (stored) {
-      setUser(stored);
-    } else {
-      // Default initial session user
-      const defaultUser: AuthUser = {
-        uid: 'user_default_123',
-        email: 'founder@example.com',
-        displayName: 'Founder',
-        photoURL: 'https://picsum.photos/seed/founder/200'
-      };
-      setUser(defaultUser);
-    }
-    setAuthReady(true);
+    let cancelled = false;
+
+    (async () => {
+      const current = await fetchCurrentUser();
+      if (cancelled) return;
+      setUser(current);
+      setHasSession(!!current);
+      setAuthReady(true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const markSignedIn = useCallback((signedIn: AuthUser) => {
+    setUser(signedIn);
+    setHasSession(true);
+    setCompanyLoading(true);
+  }, []);
+
+  const markSignedOut = useCallback(() => {
+    setUser(null);
+    setHasSession(false);
+    setCompany(null);
+    setCompanyLoading(false);
+    setTeam([]);
+    setMessages([]);
+    setTasks([]);
+    setGoals([]);
+    setAssets([]);
+    setResolutions([]);
   }, []);
 
   // Fetch company data for logged in user
@@ -420,7 +442,7 @@ export function CSuiteProvider({ children }: { children: ReactNode }) {
 
   return (
     <CSuiteContext.Provider value={{ 
-      user, authReady, company, companyLoading, setCompany, updateCompany, 
+      user, authReady, hasSession, markSignedIn, markSignedOut, company, companyLoading, setCompany, updateCompany, 
       team, setTeam, updateAgent, 
       messages, addMessage, updateMessage, clearMessages,
       tasks, addTask, updateTask, deleteTask,

@@ -8,6 +8,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import http from "http";
 import nodemailer from "nodemailer";
 import pg from "pg";
+import crypto from "crypto";
+import { Readable } from "stream";
 
 const { Pool } = pg;
 
@@ -37,8 +39,227 @@ const memoryDb: {
   resolutions: new Map()
 };
 
-memoryDb.users.set('admin_01', { id: 'admin_01', email: 'admin@csuite.ai', password: 'AdminPassword123!', name: 'System Admin', avatarUrl: 'https://picsum.photos/seed/admin/200' });
-memoryDb.users.set('user_default_123', { id: 'user_default_123', email: 'founder@example.com', password: 'FounderPassword123!', name: 'Founder', avatarUrl: 'https://picsum.photos/seed/founder/200' });
+// ---------------------------------------------------------------------------
+// Authentication: password hashing, sessions, ownership checks
+// ---------------------------------------------------------------------------
+
+const SESSION_COOKIE = "csuite_session";
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+
+interface SessionRecord {
+  userId: string;
+  expiresAt: number;
+}
+
+const memorySessions = new Map<string, SessionRecord>();
+
+function hashToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyPassword(password: string, stored?: string | null): boolean {
+  if (!stored || !stored.startsWith("scrypt$")) return false;
+  const [, salt, expected] = stored.split("$");
+  if (!salt || !expected) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expectedBuf = Buffer.from(expected, "hex");
+    if (derived.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(derived, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
+function parseCookies(header?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (!key) continue;
+    const raw = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(raw);
+    } catch {
+      out[key] = raw;
+    }
+  }
+  return out;
+}
+
+type PublicUser = { id: string; email: string; name: string; avatarUrl: string };
+
+function toPublicUser(row: any): PublicUser {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || "Founder",
+    avatarUrl: row.avatarUrl || row.avatar_url || ""
+  };
+}
+
+async function findUserByEmail(email: string): Promise<any | null> {
+  const normalized = email.trim().toLowerCase();
+  if (usePostgres && pool) {
+    try {
+      const result = await pool.query(`SELECT * FROM users WHERE LOWER(email) = $1`, [normalized]);
+      if (result.rows.length > 0) return result.rows[0];
+    } catch (e) {
+      console.error("PG findUserByEmail error:", e);
+    }
+  }
+  for (const user of memoryDb.users.values()) {
+    if ((user.email || "").toLowerCase() === normalized) return user;
+  }
+  return null;
+}
+
+async function findUserById(id: string): Promise<any | null> {
+  if (usePostgres && pool) {
+    try {
+      const result = await pool.query(`SELECT * FROM users WHERE id = $1`, [id]);
+      if (result.rows.length > 0) return result.rows[0];
+    } catch (e) {
+      console.error("PG findUserById error:", e);
+    }
+  }
+  return memoryDb.users.get(id) || null;
+}
+
+async function saveUser(user: { id: string; email: string; password: string; name: string; avatarUrl: string; createdAt: number }) {
+  if (usePostgres && pool) {
+    try {
+      await pool.query(
+        `INSERT INTO users (id, email, password, name, avatar_url, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, password = EXCLUDED.password, name = EXCLUDED.name, avatar_url = EXCLUDED.avatar_url`,
+        [user.id, user.email, user.password, user.name, user.avatarUrl, user.createdAt]
+      );
+    } catch (e) {
+      console.error("PG saveUser error:", e);
+    }
+  }
+  memoryDb.users.set(user.id, { ...user, avatar_url: user.avatarUrl });
+}
+
+async function createSession(userId: string): Promise<{ token: string; expiresAt: number }> {
+  const token = crypto.randomBytes(32).toString("base64url");
+  const tokenHash = hashToken(token);
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+
+  if (usePostgres && pool) {
+    try {
+      await pool.query(
+        `INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, $3)
+         ON CONFLICT (token_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at`,
+        [tokenHash, userId, expiresAt]
+      );
+    } catch (e) {
+      console.error("PG createSession error:", e);
+    }
+  }
+  memorySessions.set(tokenHash, { userId, expiresAt });
+  return { token, expiresAt };
+}
+
+async function resolveSession(token?: string): Promise<string | null> {
+  if (!token) return null;
+  const tokenHash = hashToken(token);
+
+  if (usePostgres && pool) {
+    try {
+      const result = await pool.query(`SELECT user_id, expires_at FROM sessions WHERE token_hash = $1`, [tokenHash]);
+      if (result.rows.length > 0) {
+        const row = result.rows[0];
+        if (Number(row.expires_at) > Date.now()) return row.user_id;
+        await pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash]);
+        memorySessions.delete(tokenHash);
+        return null;
+      }
+    } catch (e) {
+      console.error("PG resolveSession error:", e);
+    }
+  }
+
+  const session = memorySessions.get(tokenHash);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    memorySessions.delete(tokenHash);
+    return null;
+  }
+  return session.userId;
+}
+
+async function destroySession(token?: string) {
+  if (!token) return;
+  const tokenHash = hashToken(token);
+  memorySessions.delete(tokenHash);
+  if (usePostgres && pool) {
+    try {
+      await pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash]);
+    } catch (e) {
+      console.error("PG destroySession error:", e);
+    }
+  }
+}
+
+async function companyOwnedBy(companyId: string, userId: string): Promise<boolean> {
+  if (usePostgres && pool) {
+    try {
+      const result = await pool.query(`SELECT owner_id FROM companies WHERE id = $1`, [companyId]);
+      if (result.rows.length > 0) return result.rows[0].owner_id === userId;
+    } catch (e) {
+      console.error("PG companyOwnedBy error:", e);
+    }
+  }
+  const company = memoryDb.companies.get(companyId);
+  return !!company && company.ownerId === userId;
+}
+
+// Fixed allowlist - these names are interpolated into SQL, never user input.
+const OWNED_ENTITY_TABLES = ["agents", "messages", "tasks", "goals", "assets", "resolutions"] as const;
+type OwnedEntityTable = (typeof OWNED_ENTITY_TABLES)[number];
+
+async function entityCompanyId(table: OwnedEntityTable, id: string): Promise<string | undefined> {
+  if (usePostgres && pool) {
+    try {
+      const result = await pool.query(`SELECT company_id FROM ${table} WHERE id = $1`, [id]);
+      if (result.rows.length > 0) return result.rows[0].company_id;
+    } catch (e) {
+      console.error(`PG entityCompanyId(${table}) error:`, e);
+    }
+  }
+  const row = (memoryDb as any)[table]?.get(id);
+  return row?.companyId;
+}
+
+// Seed the demo accounts documented in the README, with hashed passwords.
+async function seedDemoAccounts() {
+  const demos = [
+    { id: "admin_01", email: "admin@csuite.ai", password: "AdminPassword123!", name: "System Admin", avatarUrl: "https://api.dicebear.com/7.x/personas/svg?seed=admin" },
+    { id: "user_default_123", email: "founder@example.com", password: "FounderPassword123!", name: "Founder", avatarUrl: "https://api.dicebear.com/7.x/personas/svg?seed=founder" }
+  ];
+  for (const demo of demos) {
+    const existing = await findUserById(demo.id);
+    if (existing && existing.password) continue;
+    await saveUser({
+      id: demo.id,
+      email: demo.email,
+      password: hashPassword(demo.password),
+      name: demo.name,
+      avatarUrl: demo.avatarUrl,
+      createdAt: 1700000000000
+    });
+  }
+}
 
 async function initDatabase() {
   try {
@@ -54,10 +275,21 @@ async function initDatabase() {
       CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         email TEXT UNIQUE,
+        password TEXT,
         name TEXT,
         avatar_url TEXT,
         created_at BIGINT
       );
+
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password TEXT;
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at BIGINT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS sessions_user_id_idx ON sessions (user_id);
 
       CREATE TABLE IF NOT EXISTS companies (
         id TEXT PRIMARY KEY,
@@ -133,12 +365,6 @@ async function initDatabase() {
         created_at BIGINT
       );
 
-      -- Seed Default Admin & Founder accounts with passwords
-      INSERT INTO users (id, email, password, name, avatar_url, created_at)
-      VALUES 
-        ('admin_01', 'admin@csuite.ai', 'AdminPassword123!', 'System Admin', 'https://picsum.photos/seed/admin/200', 1700000000000),
-        ('user_default_123', 'founder@example.com', 'FounderPassword123!', 'Founder', 'https://picsum.photos/seed/founder/200', 1700000000000)
-      ON CONFLICT (id) DO UPDATE SET password = EXCLUDED.password;
     `);
     client.release();
     usePostgres = true;
@@ -151,11 +377,14 @@ async function initDatabase() {
 
 async function startServer() {
   await initDatabase();
+  await seedDemoAccounts();
 
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server });
+  // Both WebSocket endpoints authenticate on upgrade (see server.on("upgrade")).
+  const wss = new WebSocketServer({ noServer: true });
+  const genaiWss = new WebSocketServer({ noServer: true });
 
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
@@ -164,13 +393,104 @@ async function startServer() {
   const connectedClients = new Set<WebSocket>();
 
   wss.on("connection", (ws, req) => {
-    const url = req.url;
-    console.log(`WebSocket connected to: ${url}`);
+    console.log(`WebSocket connected to: ${req.url}`);
     connectedClients.add(ws);
 
     ws.on("close", () => {
       connectedClients.delete(ws);
       console.log("WebSocket disconnected");
+    });
+  });
+
+  // Relay for the Gemini Live (voice) API. The browser SDK is pointed at
+  // /api/genai, so its websocket lands here and we dial Google ourselves with
+  // the server-side key. The key is never sent to the client.
+  const GENAI_WS_UPSTREAM = "wss://generativelanguage.googleapis.com";
+
+  genaiWss.on("connection", (client, req) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      client.close(1011, "Server has no GEMINI_API_KEY configured");
+      return;
+    }
+
+    const requested = new URL(req.url || "", "http://localhost");
+    const upstreamPath = requested.pathname.replace(/^\/api\/genai/, "");
+
+    if (!upstreamPath.startsWith("/ws/") || upstreamPath.includes("..")) {
+      client.close(1008, "Unsupported AI websocket path");
+      return;
+    }
+
+    const upstream = new WebSocket(`${GENAI_WS_UPSTREAM}${upstreamPath}?key=${encodeURIComponent(apiKey)}`);
+    const pending: Array<{ data: any; binary: boolean }> = [];
+
+    upstream.on("open", () => {
+      for (const frame of pending) upstream.send(frame.data, { binary: frame.binary });
+      pending.length = 0;
+    });
+
+    upstream.on("message", (data, isBinary) => {
+      if (client.readyState === WebSocket.OPEN) client.send(data, { binary: isBinary });
+    });
+
+    upstream.on("close", (code, reason) => {
+      if (client.readyState === WebSocket.OPEN) {
+        // 1005/1006 are reserved and cannot be sent back explicitly.
+        client.close(code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1011, reason?.toString().slice(0, 120));
+      }
+    });
+
+    upstream.on("error", (err) => {
+      console.error("Gemini Live upstream error:", err?.message || err);
+      if (client.readyState === WebSocket.OPEN) client.close(1011, "Upstream AI connection failed");
+    });
+
+    client.on("message", (data, isBinary) => {
+      if (upstream.readyState === WebSocket.OPEN) {
+        upstream.send(data, { binary: isBinary });
+      } else if (upstream.readyState === WebSocket.CONNECTING) {
+        pending.push({ data, binary: isBinary });
+      }
+    });
+
+    client.on("close", () => {
+      pending.length = 0;
+      if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
+        upstream.close();
+      }
+    });
+
+    client.on("error", () => {
+      if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
+        upstream.close();
+      }
+    });
+  });
+
+  // Every websocket upgrade must carry a valid session cookie.
+  server.on("upgrade", async (req, socket, head) => {
+    const pathname = new URL(req.url || "", "http://localhost").pathname;
+
+    const isFrontendStream = pathname === "/api/frontend/stream";
+    const isGenaiStream = pathname.startsWith("/api/genai/ws/");
+
+    if (!isFrontendStream && !isGenaiStream) {
+      socket.destroy();
+      return;
+    }
+
+    const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    const userId = await resolveSession(token);
+    if (!userId) {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    const target = isGenaiStream ? genaiWss : wss;
+    target.handleUpgrade(req, socket as any, head, (ws) => {
+      target.emit("connection", ws, req);
     });
   });
 
@@ -185,33 +505,188 @@ async function startServer() {
 
   // --- POSTGRESQL REST API ENDPOINTS ---
 
-  // Auth
-  app.post("/api/auth/login", async (req, res) => {
-    const { id, email, name, avatarUrl } = req.body;
-    const userId = id || 'user_default_123';
-    const createdAt = Date.now();
+  // ----------------------------------------------------------------- Auth
 
-    if (usePostgres && pool) {
-      try {
-        await pool.query(
-          `INSERT INTO users (id, email, name, avatar_url, created_at)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (id) DO UPDATE SET email = EXCLUDED.email, name = EXCLUDED.name, avatar_url = EXCLUDED.avatar_url`,
-          [userId, email || 'founder@example.com', name || 'Founder', avatarUrl || '', createdAt]
-        );
-      } catch (e: any) {
-        console.error("PG Auth error:", e);
-      }
+  function setSessionCookie(req: express.Request, res: express.Response, token: string) {
+    const secure = req.secure || req.headers["x-forwarded-proto"] === "https";
+    const parts = [
+      `${SESSION_COOKIE}=${token}`,
+      "HttpOnly",
+      "SameSite=Lax",
+      "Path=/",
+      `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+    ];
+    if (secure) parts.push("Secure");
+    res.setHeader("Set-Cookie", parts.join("; "));
+  }
+
+  function clearSessionCookie(res: express.Response) {
+    res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
+  }
+
+  app.post("/api/auth/signup", async (req, res) => {
+    const { email, password, name } = req.body || {};
+
+    if (typeof email !== "string" || !email.includes("@")) {
+      return res.status(400).json({ error: "A valid email address is required." });
     }
-    
-    const user = { id: userId, email: email || 'founder@example.com', name: name || 'Founder', avatarUrl: avatarUrl || '' };
-    memoryDb.users.set(userId, user);
-    res.json({ success: true, user });
+    if (typeof password !== "string" || password.length < 8) {
+      return res.status(400).json({ error: "Password must be at least 8 characters." });
+    }
+
+    const existing = await findUserByEmail(email);
+    if (existing) {
+      return res.status(409).json({ error: "An account with that email already exists." });
+    }
+
+    const id = crypto.randomUUID();
+    const displayName = (typeof name === "string" && name.trim()) || email.split("@")[0];
+    const user = {
+      id,
+      email: email.trim().toLowerCase(),
+      password: hashPassword(password),
+      name: displayName,
+      avatarUrl: `https://api.dicebear.com/7.x/personas/svg?seed=${encodeURIComponent(id)}`,
+      createdAt: Date.now()
+    };
+    await saveUser(user);
+
+    const { token } = await createSession(id);
+    setSessionCookie(req, res, token);
+    res.json({ success: true, user: toPublicUser(user) });
+  });
+
+  app.post("/api/auth/login", async (req, res) => {
+    const { email, password } = req.body || {};
+
+    if (typeof email !== "string" || typeof password !== "string") {
+      return res.status(400).json({ error: "Email and password are required." });
+    }
+
+    const record = await findUserByEmail(email);
+    if (!record || !verifyPassword(password, record.password)) {
+      return res.status(401).json({ error: "Incorrect email or password." });
+    }
+
+    const { token } = await createSession(record.id);
+    setSessionCookie(req, res, token);
+    res.json({ success: true, user: toPublicUser(record) });
+  });
+
+  app.post("/api/auth/logout", async (req, res) => {
+    const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    await destroySession(token);
+    clearSessionCookie(res);
+    res.json({ success: true });
+  });
+
+  app.get("/api/auth/me", async (req, res) => {
+    const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    const userId = await resolveSession(token);
+    if (!userId) return res.status(401).json({ error: "Not authenticated" });
+
+    const record = await findUserById(userId);
+    if (!record) return res.status(401).json({ error: "Not authenticated" });
+
+    res.json({ user: toPublicUser(record) });
+  });
+
+  // ------------------------------------------------- API guard (auth + ACL)
+  //
+  // Everything under /api requires a session except the paths below.
+  // /at/voice is an inbound webhook called by Africa's Talking, not by a user.
+  const PUBLIC_API_PATHS = new Set([
+    "/health",
+    "/auth/signup",
+    "/auth/login",
+    "/auth/logout",
+    "/auth/me",
+    "/at/voice"
+  ]);
+
+  app.use("/api", async (req, res, next) => {
+    if (PUBLIC_API_PATHS.has(req.path)) return next();
+
+    const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+    const userId = await resolveSession(token);
+    if (!userId) return res.status(401).json({ error: "Not authenticated" });
+
+    const user = await findUserById(userId);
+    if (!user) return res.status(401).json({ error: "Not authenticated" });
+    (req as any).user = toPublicUser(user);
+
+    try {
+      // /api/companies/:companyId/... and /api/companies/:id
+      const companyMatch = req.path.match(/^\/companies\/([^/]+)(\/|$)/);
+      if (companyMatch) {
+        if (!(await companyOwnedBy(companyMatch[1], userId))) {
+          return res.status(403).json({ error: "You do not have access to that workspace." });
+        }
+      }
+
+      // /api/agents/:id, /api/messages/:id, ... resolved through their company
+      const entityMatch = req.path.match(/^\/(agents|messages|tasks|goals|assets|resolutions)\/([^/]+)$/);
+      if (entityMatch) {
+        const companyId = await entityCompanyId(entityMatch[1] as OwnedEntityTable, entityMatch[2]);
+        if (!companyId || !(await companyOwnedBy(companyId, userId))) {
+          return res.status(403).json({ error: "You do not have access to that record." });
+        }
+      }
+
+      next();
+    } catch (e) {
+      console.error("API guard error:", e);
+      res.status(500).json({ error: "Authorization check failed" });
+    }
+  });
+
+  // ------------------------------------------------------- Gemini AI proxy
+  //
+  // The browser talks to this path instead of Google so the API key never
+  // leaves the server. Requests are already authenticated by the guard above.
+  const GENAI_UPSTREAM = "https://generativelanguage.googleapis.com";
+
+  app.use("/api/genai", async (req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({ error: "This server has no GEMINI_API_KEY configured." });
+    }
+
+    // req.url is the path after the mount point, e.g. /v1beta/models/x:generateContent
+    if (!/^\/v1[a-z0-9]*\//.test(req.url) || req.url.includes("..")) {
+      return res.status(400).json({ error: "Unsupported AI request path." });
+    }
+
+    try {
+      const upstream = await fetch(`${GENAI_UPSTREAM}${req.url}`, {
+        method: req.method,
+        headers: {
+          "content-type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: req.method === "GET" || req.method === "HEAD" ? undefined : JSON.stringify(req.body ?? {})
+      });
+
+      res.status(upstream.status);
+      const contentType = upstream.headers.get("content-type");
+      if (contentType) res.setHeader("Content-Type", contentType);
+      res.setHeader("Cache-Control", "no-store");
+
+      if (upstream.body) {
+        Readable.fromWeb(upstream.body as any).pipe(res);
+      } else {
+        res.end();
+      }
+    } catch (e: any) {
+      console.error("GenAI proxy error:", e?.message || e);
+      res.status(502).json({ error: "The AI service could not be reached." });
+    }
   });
 
   // Companies
   app.get("/api/companies", async (req, res) => {
-    const ownerId = req.query.ownerId as string;
+    // Always scoped to the signed-in user; any ownerId in the query is ignored.
+    const ownerId = (req as any).user.id as string;
     if (usePostgres && pool) {
       try {
         const result = await pool.query(`SELECT * FROM companies WHERE owner_id = $1 ORDER BY created_at DESC`, [ownerId]);
@@ -236,7 +711,8 @@ async function startServer() {
   });
 
   app.post("/api/companies", async (req, res) => {
-    const company = req.body;
+    // Ownership is taken from the session, never from the request body.
+    const company = { ...req.body, ownerId: (req as any).user.id };
     if (usePostgres && pool) {
       try {
         await pool.query(

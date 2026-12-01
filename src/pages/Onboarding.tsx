@@ -10,14 +10,18 @@ import { INDUSTRIES, CATEGORIES } from '../constants';
 
 export function Onboarding() {
   const navigate = useNavigate();
-  const { user, authReady, company, companyLoading, setCompany, setTeam } = useCSuite();
+  const { user, authReady, hasSession, company, companyLoading, setCompany, setTeam } = useCSuite();
   const [loading, setLoading] = useState(false);
 
   React.useEffect(() => {
+    if (authReady && !hasSession) {
+      navigate('/', { replace: true });
+      return;
+    }
     if (authReady && !companyLoading && company) {
       navigate('/dashboard');
     }
-  }, [authReady, companyLoading, company, navigate]);
+  }, [authReady, hasSession, companyLoading, company, navigate]);
 
   const [formData, setFormData] = useState({
     name: '',
